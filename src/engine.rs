@@ -246,7 +246,11 @@ impl AssemblyEngine {
     /// 2. All parts after the removed part will have their indices decremented. Placements
     ///    using these parts will be automatically updated to use the new indices.
     pub fn remove_part(&mut self, part_idx: usize) {
-        self.model.placements.retain(|x| x.part_index != part_idx);
+        for placement_idx in (0..self.model.placements.len()).rev() {
+            if self.model.placements[placement_idx].part_index == part_idx {
+                self.remove_placement(placement_idx);
+            }
+        }
         self.parts.remove(part_idx);
         self.model.placements.iter_mut().for_each(|x| {
             if x.part_index > part_idx {
@@ -424,6 +428,40 @@ impl AssemblyEngine {
         }
 
         self.obbs_to_index.extend(&c_bboxes);
+    }
+
+    /// Removes a placement from the model.
+    pub fn remove_placement(&mut self, placement_idx: usize) {
+        // Remove placement
+        self.model.placements.remove(placement_idx);
+
+        // Clean up cached state used for optimizations
+        self.cached_part_bboxes.remove(placement_idx);
+        self.placement_aabbs.remove(placement_idx);
+
+        // Remove connections to/from this placement
+        self.connections.remove(placement_idx);
+        for connector in self.connections.iter_mut().flatten() {
+            connector.retain(|connection| connection.placement_idx != placement_idx);
+            for connection in connector {
+                if connection.placement_idx > placement_idx {
+                    connection.placement_idx -= 1;
+                }
+            }
+        }
+
+        // Recompute model's bounding box
+        self.bounds = self
+            .placement_aabbs
+            .iter()
+            .fold(AABB::ZERO, |bounds, bbox| bounds.expand(bbox));
+
+        // Rebuild octree from scratch
+        self.octree = Octree::new(self.octree.root.volume.expand(&self.bounds));
+        for bbox in self.cached_part_bboxes.iter().flatten() {
+            self.octree.add(*bbox);
+        }
+        self.obbs_to_index.clear();
     }
 
     /// Performs a query against the current model.
@@ -1031,6 +1069,128 @@ mod tests {
                 .rotation
                 .abs_diff_eq(new_placement.rotation, EQ_EPS)
         );
+    }
+
+    #[test]
+    fn remove_placement_cleans_collision_data() {
+        for removed_idx in [0, 1] {
+            let part = Part {
+                bboxes: vec![AABB {
+                    center: Vec3::ZERO,
+                    half_sizes: Vec3::ONE,
+                }],
+                connectors: Vec::new(),
+                rot_syms: Vec::new(),
+            };
+            let mut engine = AssemblyEngine::new(&[part], &AssemblyEngineConfig::default());
+            let placements = [0., 100., 10.].map(|x| Placement {
+                part_index: 0,
+                position: Vec3::new(x, 0., 0.),
+                rotation: Quat::IDENTITY,
+            });
+            engine.add_placement(placements[0]);
+            engine.query(&Query::default());
+            engine.add_placement(placements[1]);
+            engine.add_placement(placements[2]);
+
+            // Exercise removal of both indexed and pending boxes, including
+            // pending geometry outside the original octree volume.
+            engine.remove_placement(removed_idx);
+            assert_eq!(engine.get_model().placements.len(), 2);
+            assert_eq!(engine.placement_aabbs.len(), 2);
+            assert_eq!(engine.cached_part_bboxes.len(), 2);
+            assert_eq!(engine.octree.bboxes.len(), 2);
+            assert!(engine.obbs_to_index.is_empty());
+            for (idx, placement) in placements.iter().enumerate() {
+                assert_eq!(engine.should_keep_placement(placement), idx == removed_idx);
+            }
+            let max_x = if removed_idx == 1 { 11. } else { 101. };
+            assert_eq!(engine.bounds.center.x + engine.bounds.half_sizes.x, max_x);
+            engine.query(&Query::default());
+            assert_eq!(engine.octree.bboxes.len(), 2);
+
+            engine.remove_placement(1);
+            engine.remove_placement(0);
+            assert!(engine.get_model().placements.is_empty());
+            assert!(engine.connections.is_empty());
+            assert!(engine.placement_aabbs.is_empty());
+            assert!(engine.cached_part_bboxes.is_empty());
+            assert!(engine.octree.bboxes.is_empty());
+            assert!(engine.obbs_to_index.is_empty());
+            assert_eq!(engine.bounds.center, Vec3::ZERO);
+            assert_eq!(engine.bounds.half_sizes, Vec3::ZERO);
+            assert!(placements.iter().all(|p| engine.should_keep_placement(p)));
+        }
+    }
+
+    #[test]
+    fn remove_placement_updates_connections() {
+        let mut engine = AssemblyEngine::new(&[create_1x1()], &AssemblyEngineConfig::default());
+        let placements = [0., 6., 12., 18.].map(|z| Placement {
+            part_index: 0,
+            position: Vec3::new(0., 0., z),
+            rotation: Quat::IDENTITY,
+        });
+        for placement in placements {
+            engine.add_placement(placement);
+        }
+
+        engine.remove_placement(1);
+        assert!(engine.connections[0][0].is_empty());
+        assert!(engine.connections[1][1].is_empty());
+        assert_eq!(engine.connections[1][0][0].placement_idx, 2);
+        assert_eq!(engine.connections[2][1][0].placement_idx, 1);
+        assert_eq!(engine.get_conn_edges(), vec![(1, 2)]);
+
+        // The released connectors can be used again after removal.
+        engine.add_placement(placements[1]);
+        let edges = engine.get_conn_edges();
+        assert_eq!(edges.len(), 3);
+        assert!(edges.contains(&(0, 3)));
+        assert!(edges.contains(&(1, 3)));
+        assert!(edges.contains(&(1, 2)));
+    }
+
+    #[test]
+    fn remove_part_cleans_all_placements() {
+        let parts = [create_1x1(), create_1x1(), create_1x1()];
+        let mut engine = AssemblyEngine::new(&parts, &AssemblyEngineConfig::default());
+        for (idx, part_index) in [0, 1, 1, 2, 0].into_iter().enumerate() {
+            engine.add_placement(Placement {
+                part_index,
+                position: Vec3::new(0., 0., idx as f32 * 6.),
+                rotation: Quat::IDENTITY,
+            });
+        }
+        engine.query(&Query::default());
+        let removed_geometry = [9., 15.].map(|z| OBB {
+            center: Vec3::new(2., 0., z),
+            half_sizes: Vec3::splat(0.1),
+            rotation: Quat::IDENTITY,
+        });
+        assert!(
+            removed_geometry
+                .iter()
+                .all(|bbox| engine.octree.intersects(bbox))
+        );
+
+        engine.remove_part(1);
+        assert_eq!(engine.get_parts().len(), 2);
+        let placements = &engine.get_model().placements;
+        assert_eq!(placements.len(), 3);
+        assert_eq!(placements[0].part_index, 0);
+        assert_eq!(placements[1].part_index, 1);
+        assert_eq!(placements[2].part_index, 0);
+        assert_eq!(engine.get_conn_edges(), vec![(1, 2)]);
+        assert_eq!(engine.cached_part_bboxes.len(), 3);
+        assert_eq!(engine.placement_aabbs.len(), 3);
+        assert_eq!(engine.octree.bboxes.len(), parts[0].bboxes.len() * 3);
+        assert!(
+            removed_geometry
+                .iter()
+                .all(|bbox| !engine.octree.intersects(bbox))
+        );
+        engine.query(&Query::default());
     }
 
     #[test]
