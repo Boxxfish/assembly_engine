@@ -234,6 +234,27 @@ impl AssemblyEngine {
         &self.parts
     }
 
+    /// Adds a new part to the engine.
+    pub fn add_part(&mut self, part: Part) {
+        self.parts.push(part);
+    }
+
+    /// Removes a part from the engine.
+    ///
+    /// This causes the following to happen:
+    /// 1. All placements with this part will be removed from the current model.
+    /// 2. All parts after the removed part will have their indices decremented. Placements
+    ///    using these parts will be automatically updated to use the new indices.
+    pub fn remove_part(&mut self, part_idx: usize) {
+        self.model.placements.retain(|x| x.part_index != part_idx);
+        self.parts.remove(part_idx);
+        self.model.placements.iter_mut().for_each(|x| {
+            if x.part_index > part_idx {
+                x.part_index -= 1;
+            }
+        });
+    }
+
     /// Adds a part onto the model.
     ///
     /// Note that the placement itself is *not* checked for validity, e.g. it's possible to pass in a placement that
