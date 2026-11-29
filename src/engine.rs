@@ -505,19 +505,23 @@ impl AssemblyEngine {
             let c_part = &self.parts[c_part_id];
 
             // Iterate over each placement in the model
-            let model_placements = query
+            let model_indices = query
                 .anchor_idx
-                .map(|x| vec![self.model.placements[x]])
-                .unwrap_or(self.model.placements.clone());
-            for m_placement in &model_placements {
+                .map(|idx| idx..idx + 1)
+                .unwrap_or(0..self.model.placements.len());
+            for m_idx in model_indices {
+                let m_placement = &self.model.placements[m_idx];
                 let m_part = &self.parts[m_placement.part_index];
                 let m_placement_to_world =
                     Mat4::from_rotation_translation(m_placement.rotation, m_placement.position);
 
                 // Iterate over every model connection in the model placement
-                for m_conn in &m_part.connectors {
+                for (m_conn_idx, m_conn) in m_part.connectors.iter().enumerate() {
                     match m_conn {
                         Connector::SnapConn(m_conn) => {
+                            if !self.connections[m_idx][m_conn_idx].is_empty() {
+                                continue;
+                            }
                             let m_conn_to_placement =
                                 Mat4::from_rotation_translation(m_conn.rotation, m_conn.position);
                             let m_conn_to_world = m_placement_to_world * m_conn_to_placement;
@@ -1191,6 +1195,48 @@ mod tests {
                 .all(|bbox| !engine.octree.intersects(bbox))
         );
         engine.query(&Query::default());
+    }
+
+    #[test]
+    fn query_snap_skips_occupied_connectors() {
+        let mut part = create_1x1();
+        // Keep collision filtering from hiding candidates on occupied connectors.
+        part.bboxes.clear();
+        let config = AssemblyEngineConfig::new(1, 1.);
+        let mut engine = AssemblyEngine::new(&[part], &config);
+        for z in [0., 6., 12.] {
+            engine.add_placement(Placement {
+                part_index: 0,
+                position: Vec3::new(0., 0., z),
+                rotation: Quat::IDENTITY,
+            });
+        }
+
+        for (anchor_idx, expected_zs) in [
+            (None, vec![-6., 18.]),
+            (Some(0), vec![-6.]),
+            (Some(1), vec![]),
+            (Some(2), vec![18.]),
+        ] {
+            for single in [false, true] {
+                let placements = engine.query(&Query {
+                    anchor_idx,
+                    single,
+                    ..Default::default()
+                });
+                let expected_count = if single {
+                    expected_zs.len().min(1)
+                } else {
+                    expected_zs.len()
+                };
+                assert_eq!(placements.len(), expected_count);
+                for placement in placements {
+                    assert!(expected_zs.iter().any(|&z| {
+                        placement.position.abs_diff_eq(Vec3::new(0., 0., z), EQ_EPS)
+                    }));
+                }
+            }
+        }
     }
 
     #[test]
