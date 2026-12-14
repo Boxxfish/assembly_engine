@@ -223,4 +223,8 @@ impl PyAssemblyEngine {
     pub fn load_state(&mut self, state: &EngineState) {
         self.engine.load_state(state);
     }
+
+    pub fn get_conn_edges(&self) -> Vec<(usize, usize)> {
+        self.engine.get_conn_edges()
+    }
 }

@@ -904,6 +904,7 @@ impl AssemblyEngine {
     /// Each edge is bidirectional and is not repeated (e.g. (0, 1) also represents (1, 0), and (1, 0) will not appear).
     pub fn get_conn_edges(&self) -> Vec<(usize, usize)> {
         let mut edges = HashSet::new();
+        #[allow(clippy::needless_range_loop)]
         for place_idx in 0..self.model.placements.len() {
             for conn in self.connections[place_idx].iter().flatten() {
                 let edge = (place_idx, conn.placement_idx);
